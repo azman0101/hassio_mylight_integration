@@ -16,7 +16,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import MyLightConfigEntry
-from .const import CONF_ELECTRIC_POWER_CAPACITY
+from .const import CONF_ELECTRIC_POWER_CAPACITY, CONF_VIRTUAL_BATTERY_ID
 from .coordinator import (
     MyLightSystemsCoordinatorData,
     MyLightSystemsDataUpdateCoordinator,
@@ -311,7 +311,8 @@ async def async_setup_entry(
     coordinator = entry.runtime_data
     has_heater_meter = _heater(coordinator.data) is not None
     has_grid_meter = coordinator.data.grid is not None and coordinator.data.grid.discovery == "found"
-    extra = VIRTUAL_BATTERY_POWER_SENSORS if coordinator.has_virtual_battery else NO_VIRTUAL_BATTERY_POWER_SENSORS
+    has_battery = bool(entry.data.get(CONF_VIRTUAL_BATTERY_ID))
+    extra = VIRTUAL_BATTERY_POWER_SENSORS if has_battery else NO_VIRTUAL_BATTERY_POWER_SENSORS
     entities: list[SensorEntity] = [
         MyLightSystemsSensor(
             entry_id=entry.entry_id,
