@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, NamedTuple
 
 from homeassistant.config_entries import ConfigEntry
@@ -58,6 +58,65 @@ class MyLightSystemsCoordinatorData(NamedTuple):
     water_heater_energy: Measure | None
     water_heater: WaterHeaterData | None = None
     grid: GridData | None = None
+    powers: dict[str, float] | None = None
+
+
+# MyLight counters move in 5-minute steps: a shorter window reads 0 W or a spike.
+MIN_POWER_WINDOW = timedelta(minutes=4)
+
+
+def _average_power(previous_ws: float, current_ws: float, elapsed_s: float) -> float | None:
+    """Average power in W between two readings of a daily energy counter in Ws."""
+    if elapsed_s <= 0:
+        return None
+    delta_ws = current_ws - previous_ws
+    if delta_ws < 0:
+        # Same-day readings may fluctuate slightly due to rounding.
+        delta_ws = 0.0
+    return delta_ws / elapsed_s
+
+
+def _counters_ws(data: MyLightSystemsCoordinatorData) -> dict[str, float]:
+    """Return the available daily energy counters in Ws, including the derived grid return."""
+    measures = {
+        "produced": data.produced_energy,
+        "green": data.green_energy,
+        "grid": data.grid_energy,
+        "billed": data.grid_energy_without_battery,
+        "charge": data.msb_charge,
+        "discharge": data.msb_discharge,
+    }
+    counters = {name: m.value for name, m in measures.items() if m is not None}
+    if "produced" in counters and "green" in counters:
+        # Same formula as the grid_returned_energy sensor.
+        counters["returned"] = max(0.0, counters["produced"] - counters["green"] - counters.get("charge", 0.0))
+    return counters
+
+
+def _powers_from_rates(rates: dict[str, float], has_virtual_battery: bool) -> dict[str, float]:
+    """Map counter rates (W) to sensor powers; signed ones are positive into the home."""
+    powers: dict[str, float] = {}
+    if "produced" in rates:
+        powers["solar_power"] = rates["produced"]
+    if "green" in rates and "grid" in rates:
+        powers["consumption_power"] = rates["green"] + rates["grid"]
+    if "returned" in rates and not has_virtual_battery:
+        powers["grid_returned_power"] = rates["returned"]
+    # With a virtual battery only the billed import is grid; the rest is the battery discharging.
+    imported = rates.get("billed") if has_virtual_battery else rates.get("grid")
+    if imported is not None and "returned" in rates:
+        powers["grid_net_power"] = imported - rates["returned"]
+    if has_virtual_battery:
+        for name, key in (
+            ("charge", "msb_charge_power"),
+            ("discharge", "msb_discharge_power"),
+            ("billed", "grid_billed_power"),
+        ):
+            if name in rates:
+                powers[key] = rates[name]
+        if "charge" in rates and "discharge" in rates:
+            powers["msb_net_power"] = rates["discharge"] - rates["charge"]
+    return powers
 
 
 # https://developers.home-assistant.io/docs/integration_fetching_data#coordinated-single-api-poll-for-data-for-all-entities
@@ -76,6 +135,9 @@ class MyLightSystemsDataUpdateCoordinator(DataUpdateCoordinator[MyLightSystemsCo
     ) -> None:
         """Initialize."""
         self.client = client
+        self.has_virtual_battery = bool(config_entry.data.get(CONF_VIRTUAL_BATTERY_ID))
+        self._previous_counters: tuple[datetime, date, dict[str, float]] | None = None
+        self._last_powers: dict[str, float] = {}
         self.__auth_token: str | None = None
         self.__token_expiration: datetime | None = None
         self._auth_lock = asyncio.Lock()
@@ -87,6 +149,35 @@ class MyLightSystemsDataUpdateCoordinator(DataUpdateCoordinator[MyLightSystemsCo
             update_interval=timedelta(minutes=scan_interval),
             config_entry=config_entry,
         )
+
+    def _compute_powers(self, local_today: date, data: MyLightSystemsCoordinatorData) -> dict[str, float]:
+        """Derive average powers from the daily energy counters MyLight bills on.
+
+        shortcut: averaged over the whole refresh interval and blind to a lagging API bucket,
+        switch to per-bucket timestamps if MyLight ever exposes them.
+        """
+        counters = _counters_ws(data)
+        now = dt_util.utcnow()
+        previous = self._previous_counters
+        if previous is None or previous[1] != local_today or now < previous[0]:
+            # Never divide a partial new day by an interval spanning midnight.
+            self._previous_counters = (now, local_today, counters)
+            self._last_powers = {}
+            return self._last_powers
+        if now - previous[0] < MIN_POWER_WINDOW:
+            # Extra refresh (startup, relay toggle, update_entity): keep the reference and the last powers.
+            return self._last_powers
+        self._previous_counters = (now, local_today, counters)
+        previous_time, _, previous_counters = previous
+        elapsed_s = (now - previous_time).total_seconds()
+        rates: dict[str, float] = {}
+        for name, value in counters.items():
+            if name in previous_counters:
+                rate = _average_power(previous_counters[name], value, elapsed_s)
+                if rate is not None:
+                    rates[name] = rate
+        self._last_powers = _powers_from_rates(rates, self.has_virtual_battery)
+        return self._last_powers
 
     async def _async_update_data(self) -> MyLightSystemsCoordinatorData:
         """Update data via library."""
@@ -145,6 +236,7 @@ class MyLightSystemsDataUpdateCoordinator(DataUpdateCoordinator[MyLightSystemsCo
                 grid=grid,
             )
 
+            data = data._replace(powers=self._compute_powers(now.date(), data))
             self._data = data
 
             LOGGER.info(
