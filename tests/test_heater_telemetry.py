@@ -214,6 +214,10 @@ def test_power_freshness_and_zero(age, expected):
 @pytest.mark.asyncio
 async def test_coordinator_retains_energy_entity_and_isolates_optional_failure(monkeypatch):
     c = object.__new__(MyLightSystemsDataUpdateCoordinator)
+    # This fixture skips the coordinator constructor.
+    c._previous_counters = None
+    c._last_powers = {}
+    c.has_virtual_battery = True
     c.config_entry = SimpleNamespace(
         data={
             "email": "test@example.invalid",
